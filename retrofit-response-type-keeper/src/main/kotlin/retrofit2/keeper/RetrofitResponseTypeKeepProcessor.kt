@@ -20,9 +20,12 @@ import javax.annotation.processing.AbstractProcessor
 import javax.annotation.processing.Processor
 import javax.annotation.processing.RoundEnvironment
 import javax.lang.model.SourceVersion
+import javax.lang.model.element.ElementKind
 import javax.lang.model.element.ExecutableElement
 import javax.lang.model.element.TypeElement
+import javax.lang.model.type.ArrayType
 import javax.lang.model.type.DeclaredType
+import javax.lang.model.type.ExecutableType
 import javax.lang.model.type.TypeMirror
 import javax.lang.model.type.WildcardType
 import javax.tools.StandardLocation.CLASS_OUTPUT
@@ -51,31 +54,43 @@ class RetrofitResponseTypeKeepProcessor : AbstractProcessor() {
     val elements = processingEnv.elementUtils
     val types = processingEnv.typeUtils
 
-    val methods = supportedAnnotationTypes
+    val supportedAnnotationTypes = this.supportedAnnotationTypes
       .mapNotNull(elements::getTypeElement)
-      .flatMap(roundEnv::getElementsAnnotatedWith)
+      .toSet()
 
     val elementToReferencedTypes = mutableMapOf<TypeElement, MutableSet<String>>()
-    for (method in methods) {
-      val executableElement = method as ExecutableElement
+    val services = roundEnv.rootElements
+      .filterIsInstance<TypeElement>()
+      .filter { it.kind == ElementKind.INTERFACE || it.kind.isClass }
 
-      val serviceType = method.enclosingElement as TypeElement
-      val referenced = elementToReferencedTypes.getOrPut(serviceType, ::LinkedHashSet)
+    for (service in services) {
+      for (method in elements.getAllMembers(service).filterIsInstance<ExecutableElement>()) {
+        if (method.annotationMirrors.none { it.annotationType.asElement() in supportedAnnotationTypes }) {
+          continue
+        }
 
-      val returnType = executableElement.returnType as DeclaredType
-      returnType.recursiveParameterizedTypesTo(referenced)
+        val referenced = elementToReferencedTypes.getOrPut(service, ::LinkedHashSet)
 
-      // Retrofit has special support for 'suspend fun' in Kotlin which manifests as a
-      // final Continuation parameter whose generic type is the declared return type.
-      executableElement.parameters
-        .lastOrNull()
-        ?.asType()
-        ?.takeIf { types.erasure(it).toString() == "kotlin.coroutines.Continuation" }
-        ?.let { (it as DeclaredType).typeArguments.single() }
-        ?.recursiveParameterizedTypesTo(referenced)
+        val serviceDeclaredType = service.asType() as? DeclaredType ?: continue
+        val executableType = types.asMemberOf(serviceDeclaredType, method) as ExecutableType
+
+        executableType.returnType.recursiveParameterizedTypesTo(referenced)
+
+        // Retrofit has special support for 'suspend fun' in Kotlin which manifests as a
+        // final Continuation parameter whose generic type is the declared return type.
+        val lastParameter = method.parameters.lastOrNull()
+        if (lastParameter != null &&
+            types.erasure(lastParameter.asType()).toString() == "kotlin.coroutines.Continuation") {
+          val continuationType = executableType.parameterTypes.last() as DeclaredType
+          continuationType.typeArguments.single().recursiveParameterizedTypesTo(referenced)
+        }
+      }
     }
 
     for ((element, referencedTypes) in elementToReferencedTypes) {
+      if (referencedTypes.isEmpty()) {
+        continue
+      }
       val typeName = element.qualifiedName.toString()
       val outputFile = "META-INF/proguard/retrofit-response-type-keeper-$typeName.pro"
       val rules = processingEnv.filer.createResource(CLASS_OUTPUT, "", outputFile, element)
@@ -94,6 +109,9 @@ class RetrofitResponseTypeKeepProcessor : AbstractProcessor() {
       is WildcardType -> {
         extendsBound?.recursiveParameterizedTypesTo(types)
         superBound?.recursiveParameterizedTypesTo(types)
+      }
+      is ArrayType -> {
+        componentType.recursiveParameterizedTypesTo(types)
       }
       is DeclaredType -> {
         for (typeArgument in typeArguments) {
